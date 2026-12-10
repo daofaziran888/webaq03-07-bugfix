@@ -60,6 +60,15 @@
             >
               {{ action }}
             </button>
+            <RouterLink
+              v-for="link in meta.links ?? []"
+              :key="link.label"
+              class="link row-link"
+              :data-testid="`link-${row.id}-${link.label}`"
+              :to="{ path: `/${link.target}`, query: { [link.targetField]: String(row[link.sourceField] ?? '') } }"
+            >
+              {{ link.label }}
+            </RouterLink>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -88,6 +97,7 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
+      <span v-if="noticeMessage" class="notice-text" data-testid="receipt">{{ noticeMessage }}</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
     </footer>
 
@@ -173,7 +183,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 
 import {
   createEntry,
@@ -182,6 +193,7 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
+import { storageKey } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
 import {
   type CrossFlowAction,
@@ -193,11 +205,15 @@ import {
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const route = useRoute()
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const noticeMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
+// 深链重开单笔记录时按 id 过滤（/<模块>?id=280），目标行直接落在首屏
+const focusId = ref<number | null>(null)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
@@ -244,7 +260,43 @@ function applyCrossMark() {
 
 function resetFilters() {
   filters.value = {}
+  focusId.value = null
   void reload()
+}
+
+function firstQueryValue(raw: unknown): string {
+  const value = Array.isArray(raw) ? raw[0] : raw
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+// 深链重开某一笔在办记录：支持 `?id=<记录 id>`（或 `?focus=`）以及任意字段过滤，
+// 例如 /handover?待检样品=S-2。带条件进入时只列出目标记录，
+// 窄窗口（390×844）下确认按钮也落在首屏坐标内。
+function applyQueryFilters() {
+  const next: Record<string, string> = {}
+  for (const field of meta.fields) {
+    const value = firstQueryValue(route.query[field])
+    if (value !== '') next[field] = value
+  }
+  filters.value = next
+  const idText = firstQueryValue(route.query.id ?? route.query.focus)
+  const parsed = Number(idText)
+  focusId.value = idText !== '' && Number.isFinite(parsed) ? parsed : null
+}
+
+watch(
+  () => route.query,
+  () => {
+    applyQueryFilters()
+    void reload()
+  },
+)
+
+// 另一标签页写入后，本页列表跟着刷新，交接与追溯看到的就是实际保存的结果
+function onStorage(event: StorageEvent) {
+  if (event.key === null || event.key === storageKey()) {
+    void reload()
+  }
 }
 
 async function exportRows() {
@@ -265,11 +317,13 @@ function openCreate() {
 async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
+    noticeMessage.value = result.message
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
   } finally {
@@ -279,10 +333,12 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
     await reload()
+    noticeMessage.value = result.message
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
@@ -295,12 +351,24 @@ async function reload() {
   try {
     const payload = await listEntries(meta.key, filters.value)
     if (current !== requestNumber) return
-    rows.value = payload.items
-    total.value = payload.total
+    const items =
+      focusId.value === null
+        ? payload.items
+        : payload.items.filter((row) => Number(row.id) === focusId.value)
+    rows.value = items
+    total.value = items.length
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  applyQueryFilters()
+  void reload()
+  window.addEventListener('storage', onStorage)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('storage', onStorage)
+})
 </script>
